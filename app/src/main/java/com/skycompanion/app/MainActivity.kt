@@ -38,12 +38,12 @@ class MainActivity : Activity() {
             startForegroundService(Intent(this, CompanionService::class.java))
         }
         button("Stop") { stopService(Intent(this, CompanionService::class.java)) }
-        button("Share control list") { shareControlList() }
+        button("Share traffic sample") { shareTraffic() }
         setContentView(layout)
     }
 
-    private fun shareControlList() {
-        val file = File(filesDir, "manifest.txt")
+    private fun shareTraffic() {
+        val file = File(filesDir, "traffic.txt")
         if (!file.exists()) {
             Toast.makeText(this, "Connect to a flight first", Toast.LENGTH_LONG).show()
             return
@@ -52,6 +52,6 @@ class MainActivity : Activity() {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, file.readText().take(100_000))
         }
-        startActivity(Intent.createChooser(send, "Share control list"))
+        startActivity(Intent.createChooser(send, "Share traffic sample"))
     }
 }

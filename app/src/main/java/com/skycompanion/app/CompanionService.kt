@@ -84,49 +84,112 @@ class CompanionService : Service() {
         return listOf("127.0.0.1") + own
     }
 
-    private fun readManifest(host: String): String =
-        Socket().use { socket ->
-            socket.connect(InetSocketAddress(host, 10112), 2000)
-            socket.soTimeout = 5000
-            val request = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(-1).put(0.toByte())
-            socket.getOutputStream().write(request.array())
-            val input = DataInputStream(socket.getInputStream())
-            fun int() = Integer.reverseBytes(input.readInt())
-            int() // echoed id
-            int() // total data length
-            val length = int()
-            require(length in 1..5_000_000) { "Unexpected reply" }
-            val bytes = ByteArray(length)
-            input.readFully(bytes)
-            String(bytes, Charsets.UTF_8)
+    /** One open connection to the game. */
+    private class Link(host: String) {
+        private val socket = Socket()
+        private val input: DataInputStream
+        val manifest: String
+        private val entries: Map<String, Pair<Int, Int>>
+
+        init {
+            try {
+                socket.connect(InetSocketAddress(host, 10112), 2000)
+                socket.soTimeout = 5000
+                input = DataInputStream(socket.getInputStream())
+                send(-1)
+                int() // echoed id
+                int() // total data length
+                manifest = String(bytes(int()), Charsets.UTF_8)
+                entries = manifest.lines().mapNotNull { line ->
+                    val parts = line.trim().split(",", limit = 3)
+                    val id = parts[0].toIntOrNull()
+                    val type = parts.getOrNull(1)?.toIntOrNull()
+                    if (parts.size == 3 && id != null && type != null) parts[2] to (id to type) else null
+                }.toMap()
+            } catch (e: Exception) {
+                socket.close()
+                throw e
+            }
         }
 
+        private fun send(id: Int) {
+            val request = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN).putInt(id).put(0.toByte())
+            socket.getOutputStream().write(request.array())
+        }
+
+        private fun int() = Integer.reverseBytes(input.readInt())
+
+        private fun bytes(length: Int): ByteArray {
+            require(length in 0..5_000_000) { "Unexpected reply" }
+            return ByteArray(length).also { input.readFully(it) }
+        }
+
+        /** Returns null if this aircraft does not have the value. */
+        fun read(name: String): Any? {
+            val (id, type) = entries[name] ?: return null
+            send(id)
+            require(int() == id) { "Out of step" }
+            val data = ByteBuffer.wrap(bytes(int())).order(ByteOrder.LITTLE_ENDIAN)
+            return when (type) {
+                0 -> data.get().toInt() != 0
+                1 -> data.int
+                2 -> data.float.toDouble()
+                3 -> data.double
+                4 -> { val text = ByteArray(data.int); data.get(text); String(text, Charsets.UTF_8) }
+                5 -> data.long
+                else -> null
+            }
+        }
+
+        fun close() = socket.close()
+    }
+
+    private fun connect(): Link? {
+        for (host in addresses()) {
+            val link = runCatching { Link(host) }.getOrNull()
+            if (link != null) return link
+        }
+        return null
+    }
+
+    private fun say(key: String) {
+        if (voiceReady && running) {
+            voice.speak(Phrases.pick(key), TextToSpeech.QUEUE_ADD, null, key)
+        }
+    }
+
     private fun watch() {
-        var greeted = false
+        val flight = Flight(::say)
         while (running) {
-            var manifest: String? = null
-            for (host in addresses()) {
-                manifest = runCatching { readManifest(host) }.getOrNull()
-                if (manifest != null) break
-            }
-            val found = manifest
-            if (found == null) {
-                show("Looking for Infinite Flight...")
-            } else if (!found.contains("aircraft/0")) {
-                show("Connected. Waiting for a flight...")
-            } else {
-                File(filesDir, "manifest.txt").writeText(found)
-                show("Connected to your flight")
-                if (!greeted && voiceReady) {
-                    voice.speak("Welcome aboard, Captain.", TextToSpeech.QUEUE_FLUSH, null, "welcome")
-                    greeted = true
-                }
-            }
+            val link = connect()
             try {
-                Thread.sleep(5000)
+                if (link == null) {
+                    show("Looking for Infinite Flight...")
+                } else if (!link.manifest.contains("aircraft/0/")) {
+                    show("Connected. Waiting for a flight...")
+                    flight.reset()
+                } else {
+                    File(filesDir, "manifest.txt").writeText(link.manifest)
+                    // Reconnect every 30 seconds in case the aircraft changed.
+                    val until = System.currentTimeMillis() + 30_000
+                    while (running && voiceReady && System.currentTimeMillis() < until) {
+                        show(flight.update(link::read))
+                        link.read("infiniteflight/nearest_airplanes")?.let {
+                            File(filesDir, "traffic.txt").writeText(it.toString())
+                        }
+                        Thread.sleep(1000)
+                    }
+                }
+                if (link == null || !voiceReady || !link.manifest.contains("aircraft/0/")) {
+                    Thread.sleep(3000)
+                }
             } catch (e: InterruptedException) {
                 return
+            } catch (e: Exception) {
+                show("Reconnecting...")
+                try { Thread.sleep(2000) } catch (i: InterruptedException) { return }
+            } finally {
+                link?.close()
             }
         }
     }
